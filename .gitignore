@@ -1,0 +1,5 @@
+/vnote-mcp
+/vnote-mcp.exe
+/bin/
+.env
+.env.*
