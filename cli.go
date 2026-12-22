@@ -7,95 +7,113 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"strings"
+	"sync/atomic"
 	"time"
-	"unicode/utf8"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const maxReply = 1 << 20
+const maxMessage = 1 << 20
 
-// Each invocation has its own pipes and exactly one request/response pair.
-const listRequest = `{"version":1,"id":1,"method":"notebook.list","params":{}}`
-
-type notebook struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	ReadOnly     bool   `json:"readOnly"`
-	Capabilities struct {
-		Read  bool `json:"read"`
-		Write bool `json:"write"`
-		Trash bool `json:"trash"`
-	} `json:"capabilities"`
+type cliClient struct {
+	options
+	slot     chan struct{}
+	sequence atomic.Uint64
 }
 
-type listing struct {
-	Backend string     `json:"backend"`
-	Items   []notebook `json:"items"`
+type request struct {
+	method string
+	raw    json.RawMessage
+	params map[string]any
+	write  bool
 }
 
 var errInvalidReply = errors.New("invalid VNote CLI RPC response")
 
-type replyBuffer struct{ data bytes.Buffer }
+type replyBuffer struct {
+	data     bytes.Buffer
+	overflow bool
+}
 
 func (b *replyBuffer) Write(p []byte) (int, error) {
-	if len(p) > maxReply-b.data.Len() {
+	if len(p) > maxMessage-b.data.Len() {
+		b.overflow = true
 		return 0, errInvalidReply
 	}
 	return b.data.Write(p)
 }
 
-func decodeListing(data []byte) (listing, error) {
-	var reply struct {
-		Version int    `json:"version"`
-		ID      int    `json:"id"`
-		OK      bool   `json:"ok"`
-		Backend string `json:"backend"`
-		Data    struct {
-			Items []notebook `json:"items"`
-		} `json:"data"`
-	}
-	if !utf8.Valid(data) || json.Unmarshal(data, &reply) != nil ||
-		reply.Version != 1 || reply.ID != 1 || !reply.OK || reply.Data.Items == nil ||
-		(reply.Backend != "http" && reply.Backend != "local") {
-		return listing{}, errInvalidReply
-	}
-	for _, book := range reply.Data.Items {
-		if book.ID == "" {
-			return listing{}, errInvalidReply
+func (c *cliClient) acquire(ctx context.Context) (context.Context, func()) {
+	// Time waiting for another CLI must not consume the subprocess budget.
+	queue, stop := context.WithTimeout(ctx, 35*time.Second)
+	defer stop()
+	select {
+	case c.slot <- struct{}{}:
+		if queue.Err() != nil {
+			<-c.slot
+			return nil, nil
 		}
+	case <-queue.Done():
+		return nil, nil
 	}
-	return listing{Backend: reply.Backend, Items: reply.Data.Items}, nil
+	// Allow the CLI's own 30-second deadline to report known operation facts.
+	process, cancel := context.WithTimeout(ctx, 35*time.Second)
+	return process, func() {
+		cancel()
+		<-c.slot
+	}
 }
 
-func listNotebooks(ctx context.Context, cli string) (listing, error) {
+func (c *cliClient) call(ctx context.Context, req request) *mcp.CallToolResult {
 	if os.Getenv("VNOTE_API_TOKEN") == "" {
-		return listing{}, errors.New("configure VNOTE_API_TOKEN in the MCP launcher")
+		return failure("", "invalid_token", nil)
 	}
-	// Allow the CLI's default 30-second request deadline to expire first.
-	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, cli, "rpc", "--auth", "client")
+	if _, pinned := os.LookupEnv("VNOTE_API_URL"); pinned && c.backend == "local" {
+		return failure("", "invalid_configuration", nil)
+	}
+	ctx, release := c.acquire(ctx)
+	if release == nil {
+		return failure("", "deadline_exceeded", nil)
+	}
+	defer release()
+	id := c.sequence.Add(1)
+	var input bytes.Buffer
+	encoder := json.NewEncoder(&input)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(struct {
+		Version int             `json:"version"`
+		ID      uint64          `json:"id"`
+		Method  string          `json:"method"`
+		Params  json.RawMessage `json:"params"`
+	}{1, id, req.method, req.raw}); err != nil {
+		return failure("", "invalid_arguments", nil)
+	}
+	if input.Len() > maxMessage {
+		return failure("", "too_large", nil)
+	}
+	cmd := exec.CommandContext(ctx, c.cli, "rpc", "--auth", "client", "--backend", c.backend)
 	cmd.WaitDelay = time.Second
-	cmd.Stdin = strings.NewReader(listRequest)
+	cmd.Stdin = &input
 	var output replyBuffer
 	cmd.Stdout = &output
-	// Never forward CLI stderr, raw errors, or a failed response to the model.
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return listing{}, ctx.Err()
-		}
-		var exit *exec.ExitError
-		if !errors.As(err, &exit) {
-			return listing{}, errors.New("could not run vnote-cli; check the configured executable")
-		}
-		switch exit.ExitCode() {
-		case 3, 4:
-			return listing{}, errors.New("VNote denied access; check the client token and read grants")
-		case 7, 9:
-			return listing{}, errors.New("VNote is busy or unavailable")
-		default:
-			return listing{}, errors.New("VNote notebook discovery failed")
+	// Never pass a note, token, or user-provided option on argv. Never mirror stderr.
+	if err := cmd.Start(); err != nil {
+		return failure("", "cli_unavailable", nil)
+	}
+	err := cmd.Wait()
+	var exit *exec.ExitError
+	if !output.overflow && (err == nil || errors.As(err, &exit)) {
+		if result := decodeReply(output.data.Bytes(), cmd.ProcessState.ExitCode(), id, c.backend, req); result != nil {
+			return result
 		}
 	}
-	return decodeListing(output.data.Bytes())
+	// A lost response is not a rejection. In particular, do not switch backend
+	// or submit a mutation a second time after timeout, cancellation or bad JSON.
+	if req.write {
+		return failure("", "outcome_unknown", &operation{State: "unknown"})
+	}
+	if ctx.Err() != nil {
+		return failure("", "deadline_exceeded", nil)
+	}
+	return failure("", "invalid_response", nil)
 }
