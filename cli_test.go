@@ -109,12 +109,30 @@ func decodeListing(data []byte) (listing, error) {
 }
 
 func TestListing(t *testing.T) {
-	got, err := decodeListing([]byte(`{"version":1,"id":1,"ok":true,"backend":"http","data":{"items":[{"id":"nb-a","name":"笔记","readOnly":false,"capabilities":{"read":true,"write":true,"trash":false}}]}}`))
-	if err != nil || got.Backend != "http" || len(got.Items) != 1 {
-		t.Fatalf("unexpected discovery result: %+v, %v", got, err)
+	raw := decodeReply([]byte(`{"version":1,"id":1,"ok":true,"backend":"http","data":{"items":[{"id":"nb-a","name":"笔记","description":"Work notes","readOnly":false,"capabilities":{"read":true,"write":true,"trash":false}},{"id":"nb-b","name":"Personal","readOnly":true,"capabilities":{"read":true,"write":false,"trash":false}}]}}`), 0, 1, "auto", request{method: "notebook.list"})
+	if raw == nil || raw.IsError {
+		t.Fatalf("unexpected discovery failure: %v", raw)
+	}
+	payload := raw.StructuredContent.(json.RawMessage)
+	var parsed struct {
+		Backend string           `json:"backend"`
+		Items   []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(payload, &parsed); err != nil || parsed.Backend != "http" || len(parsed.Items) != 2 {
+		t.Fatalf("unexpected serialized listing: %s, %v", payload, err)
+	}
+	if parsed.Items[0]["description"] != "Work notes" {
+		t.Fatalf("expected notebook description to be preserved: %v", parsed.Items[0])
+	}
+	if _, exists := parsed.Items[1]["description"]; exists {
+		t.Fatalf("expected absent notebook description to be omitted: %v", parsed.Items[1])
+	}
+	var got listing
+	if err := json.Unmarshal(payload, &got); err != nil {
+		t.Fatal(err)
 	}
 	book := got.Items[0]
-	if book.ID != "nb-a" || book.Name != "笔记" || book.ReadOnly || !book.Capabilities.Write {
+	if book.ID != "nb-a" || book.Name != "笔记" || book.Description != "Work notes" || book.ReadOnly || !book.Capabilities.Write {
 		t.Fatalf("lost notebook properties: %+v", book)
 	}
 }

@@ -13,6 +13,7 @@ import (
 type notebook struct {
 	ID           string `json:"id"`
 	Name         string `json:"name"`
+	Description  string `json:"description,omitempty"`
 	ReadOnly     bool   `json:"readOnly"`
 	Capabilities struct {
 		Read  bool `json:"read"`

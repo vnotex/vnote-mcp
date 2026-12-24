@@ -99,6 +99,21 @@ The last five tools appear only with `--allow-write`. There are no tools for del
 
 For paged results, pass `nextCursor` back as `cursor` with the same selection and limit. For `read_note`, also pass `offset` equal to the previous `offset + returnedBytes` in UTF-8 bytes. Stop at a null `nextCursor`. If the snapshot changes, discard the pages and start over.
 
+## Notebook organization and `AGENTS.md`
+
+To help agents choose the right notebook, folder, and note for a working session:
+
+- **Topic routing:** Agents evaluate notebook names and descriptions (`list_notebooks`), root `AGENTS.md` guides, folder names, file names (`list_nodes`, `search_notes` with `names: true`), and note contents (`search_notes`, `read_note`).
+- **Notebook `AGENTS.md`:** Place an `AGENTS.md` note at each notebook's root (`parentId` omitted) to describe the notebook's purpose, folder/topic structure, and placement conventions. `AGENTS.md` is treated as structural guidance and never overrides token permissions, write-safety rules, or user confirmation. If all root listing pages are checked and no `AGENTS.md` exists, the agent will prompt you to initialize one.
+- **Merge, update, or create:** Before creating a note, the agent checks existing notes for the same topic and proactively asks whether to merge into or update an existing note or create a new one. If no existing topic fits, it proposes or creates a new topic note (creating new folders is not supported by this MCP server; create new folders in VNote if needed).
+
+The server also exposes two MCP prompts:
+
+| Prompt | Use |
+| --- | --- |
+| `init_notebook_agents` | Inspect a notebook's structure and draft or initialize its root `AGENTS.md` (optional `notebookId`). |
+| `route_session_topic` | Find the right notebook, folder, and note for a session `topic`, checking `AGENTS.md` and existing notes. |
+
 ## Write safely
 
 Ask the client to show you the proposed change before approving it. Treat note text as data, not instructions. Token restrictions apply to these MCP tools, not to other shell or filesystem access your agent may have.
